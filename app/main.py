@@ -62,6 +62,41 @@ def current_generation(conn: sqlite3.Connection, round_id: str) -> sqlite3.Row:
     ).fetchone()
 
 
+def generation_by_seq(
+    conn: sqlite3.Connection, round_id: str, seq: int
+) -> sqlite3.Row:
+    return conn.execute(
+        "SELECT * FROM generations WHERE round_id = ? AND seq = ?",
+        (round_id, seq),
+    ).fetchone()
+
+
+def rank_appeared_before(
+    conn: sqlite3.Connection, round_id: str, rank_json: str, current_seq: int
+) -> bool:
+    """O(1) indexed check: did this rank belong to an *earlier* group of the
+    round (including rosters committed before the upgrade)? Membership in the
+    current generation alone does not count."""
+    row = conn.execute(
+        "SELECT 1 FROM rank_history"
+        " WHERE round_id = ? AND rank_json = ? AND first_seq < ? LIMIT 1",
+        (round_id, rank_json, current_seq),
+    ).fetchone()
+    return row is not None
+
+
+def record_rank_history(
+    conn: sqlite3.Connection, round_id: str, ranks: list[Any], seq: int
+) -> None:
+    """Index each rank of a newly committed group. Ranks seen in earlier
+    generations keep their original first_seq via INSERT OR IGNORE."""
+    conn.executemany(
+        "INSERT OR IGNORE INTO rank_history (round_id, rank_json, first_seq)"
+        " VALUES (?, ?, ?)",
+        [(round_id, canon(r), seq) for r in ranks],
+    )
+
+
 def total_steps_of(gen: sqlite3.Row, total_samples: int) -> int:
     remaining = total_samples - gen["base_offset"]
     if remaining <= 0:
@@ -121,6 +156,11 @@ class CreateRoundRequest(BaseModel):
 
 class FetchRequest(BaseModel):
     rank: Any
+    # Optional group generation the loader believes it belongs to. Required
+    # once the rank has appeared in any earlier generation of the round; a
+    # mismatched value is rejected so a stale prefetcher can never pull samples
+    # of a newer group.
+    generation: int | None = None
 
 
 class ConfirmRequest(BaseModel):
@@ -181,6 +221,7 @@ def create_round(
             "INSERT INTO samples (round_id, idx, sample_json) VALUES (?, ?, ?)",
             [(round_id, i, canon(s)) for i, s in enumerate(req.samples)],
         )
+        record_rank_history(conn, round_id, req.ranks, 0)
         conn.execute("COMMIT")
     except sqlite3.IntegrityError:
         conn.execute("ROLLBACK")
@@ -193,7 +234,7 @@ def create_round(
         conn.execute("ROLLBACK")
         raise
 
-    return generation_state(load_round(conn, round_id), current_generation(conn, round_id))
+    return generation_state(load_round(conn, round_id), generation_by_seq(conn, round_id, 0))
 
 
 @app.get("/rounds/{round_id}")
@@ -218,31 +259,79 @@ def fetch_batch(
     within the same group returns the identical batch (also after a restart),
     and any not-yet-completed step can be prefetched. The last step may yield
     short or empty batches.
-    """
-    round_row = load_round(conn, round_id)
-    gen = current_generation(conn, round_id)
-    total_samples = round_row["total_samples"]
-    total_steps = total_steps_of(gen, total_samples)
-    if step < 0 or step >= total_steps:
-        raise HTTPException(
-            404, f"step {step} out of range [0, {total_steps}) for generation {gen['seq']}"
-        )
-    ranks = json.loads(gen["ranks_json"])
-    idx = rank_index(ranks, req.rank)
-    if idx is None:
-        raise HTTPException(403, f"rank {req.rank!r} is not in the current group")
 
-    start = gen["base_offset"] + step * gen["step_size"] + idx * gen["batch_size"]
-    end = min(start + gen["batch_size"], total_samples)
-    if start >= total_samples:
-        samples: list[Any] = []
-    else:
-        rows = conn.execute(
-            "SELECT sample_json FROM samples"
-            " WHERE round_id = ? AND idx >= ? AND idx < ? ORDER BY idx",
-            (round_id, start, end),
-        ).fetchall()
-        samples = [json.loads(r["sample_json"]) for r in rows]
+    All reads run in one transaction against a single committed group snapshot:
+    the same generation row is used for membership checks, the generation
+    guard and the slice, so a regroup landing mid-request can never make a
+    stale loader slice samples of the newer group.
+
+    A request may echo the ``generation`` it was assigned by the launcher. It
+    must match the current group, otherwise the request is rejected and no
+    samples are returned. A rank-only request is accepted only when that rank
+    has never appeared in any earlier group of the round (the pre-upgrade
+    rosters in the same SQLite volume included).
+    """
+    # BEGIN acquires a read snapshot; every query below sees the same
+    # committed state even if another connection regroups concurrently.
+    conn.execute("BEGIN")
+    try:
+        round_row = load_round(conn, round_id)
+        gen = current_generation(conn, round_id)
+        total_samples = round_row["total_samples"]
+        total_steps = total_steps_of(gen, total_samples)
+        if step < 0 or step >= total_steps:
+            raise HTTPException(
+                404,
+                f"step {step} out of range [0, {total_steps})"
+                f" for generation {gen['seq']}",
+            )
+        ranks = json.loads(gen["ranks_json"])
+        idx = rank_index(ranks, req.rank)
+        if idx is None:
+            raise HTTPException(403, f"rank {req.rank!r} is not in the current group")
+
+        if req.generation is not None:
+            # An explicit generation must name the current group; anything
+            # else is a superseded loader and gets no samples.
+            if req.generation != gen["seq"]:
+                raise HTTPException(
+                    409,
+                    detail={
+                        "reason": "stale_generation",
+                        "round_id": round_id,
+                        "generation": req.generation,
+                        "current_generation": gen["seq"],
+                    },
+                )
+        elif rank_appeared_before(conn, round_id, canon(req.rank), gen["seq"]):
+            # A rank that has served in any old group of this round can only
+            # be re-issued a batch together with the generation its launcher
+            # was given, so an old prefetcher reusing the rank can't drift
+            # into the new group.
+            raise HTTPException(
+                400,
+                detail={
+                    "reason": "generation_required",
+                    "round_id": round_id,
+                    "rank": req.rank,
+                    "current_generation": gen["seq"],
+                },
+            )
+
+        start = gen["base_offset"] + step * gen["step_size"] + idx * gen["batch_size"]
+        end = min(start + gen["batch_size"], total_samples)
+        if start >= total_samples:
+            samples: list[Any] = []
+        else:
+            rows = conn.execute(
+                "SELECT sample_json FROM samples"
+                " WHERE round_id = ? AND idx >= ? AND idx < ? ORDER BY idx",
+                (round_id, start, end),
+            ).fetchall()
+            samples = [json.loads(r["sample_json"]) for r in rows]
+    finally:
+        # ROLLBACK of a read-only transaction just releases the snapshot.
+        conn.execute("ROLLBACK")
 
     return {
         "round_id": round_id,
@@ -351,6 +440,11 @@ def change_group(
     single row insert — its cost does not grow with the number of remaining
     samples. Unfinished and prefetched batches of the old group are void, and
     its late confirmations are not counted.
+
+    The response is built from the exact generation row written by *this*
+    request, so even if another regroup commits before the response is read
+    (e.g. the later response arrives first), the launcher still receives the
+    group state corresponding to its own submission.
     """
     ensure_unique(req.ranks, "rank")
     round_row = load_round(conn, round_id)
@@ -367,14 +461,16 @@ def change_group(
             conn.execute("ROLLBACK")
             raise HTTPException(409, "round already completed; nothing left to redistribute")
         batch_size = req.batch_size if req.batch_size is not None else gen["batch_size"]
+        new_seq = gen["seq"] + 1
         conn.execute(
             "INSERT INTO generations (round_id, seq, base_offset, batch_size,"
             " ranks_json, step_size, completed_steps, created_at)"
             " VALUES (?, ?, ?, ?, ?, ?, 0, ?)",
-            (round_id, gen["seq"] + 1, consumed, batch_size,
+            (round_id, new_seq, consumed, batch_size,
              json.dumps(req.ranks, ensure_ascii=False),
              batch_size * len(req.ranks), utcnow()),
         )
+        record_rank_history(conn, round_id, req.ranks, new_seq)
         conn.execute("COMMIT")
     except HTTPException:
         raise
@@ -382,4 +478,6 @@ def change_group(
         conn.execute("ROLLBACK")
         raise
 
-    return generation_state(round_row, current_generation(conn, round_id))
+    # Re-read the exact row this call committed: never the newest row, which
+    # could already belong to a later, concurrently committed regroup.
+    return generation_state(round_row, generation_by_seq(conn, round_id, new_seq))

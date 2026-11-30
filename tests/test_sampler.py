@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import json
+import os
+import sqlite3
+import threading
 import time
 
 import pytest
@@ -325,3 +329,260 @@ def test_restart_after_regroup_keeps_new_generation(tmp_path, monkeypatch):
         confirm(c2, "r1", 0, "y", 1)
         assert c2.get("/rounds/r1").json()["completed_steps"] == 1
         assert fetch(c2, "r1", 0, "y")["samples"] == [15, 16, 17, 18, 19]
+
+
+# --------------------------------------------------------------------------- #
+# generation-aware fetching after a card swap
+# --------------------------------------------------------------------------- #
+
+def fetch_raw(client, round_id, step, payload):
+    return client.post(f"/rounds/{round_id}/steps/{step}/fetch", json=payload)
+
+
+def test_fetch_with_correct_generation_succeeds_and_wrong_one_rejected(client):
+    make_round(client, list(range(12)), 3, ["r0", "r1"])
+    client.put("/rounds/r1/group", json={"ranks": ["n0", "n1"]})  # generation 1
+
+    # the new loader names its generation and is served (resumes at offset 0:
+    # nothing was confirmed before the swap)
+    ok = fetch_raw(client, "r1", 0, {"rank": "n0", "generation": 1})
+    assert ok.status_code == 200, ok.text
+    assert ok.json()["samples"] == [0, 1, 2]
+    assert ok.json()["generation"] == 1
+
+    # a stale loader (old generation) is refused and gets no samples
+    stale = fetch_raw(client, "r1", 0, {"rank": "n0", "generation": 0})
+    assert stale.status_code == 409
+    detail = stale.json()["detail"]
+    assert detail["reason"] == "stale_generation"
+    assert detail["generation"] == 0
+    assert detail["current_generation"] == 1
+    assert "samples" not in stale.json()
+
+    # a generation from the future is refused as well
+    future = fetch_raw(client, "r1", 0, {"rank": "n0", "generation": 7})
+    assert future.status_code == 409
+    assert future.json()["detail"]["reason"] == "stale_generation"
+
+
+def test_rank_only_fetch_ok_until_rank_has_served_in_an_old_group(client):
+    make_round(client, list(range(12)), 3, ["a", "b"])  # generation 0
+    # rank-only fetch is fine while the rank has never been in an old group
+    assert fetch(client, "r1", 0, "a")["samples"] == [0, 1, 2]
+
+    client.put("/rounds/r1/group", json={"ranks": ["a", "c"]})  # generation 1
+    # 'a' carries over from the old group: a bare rank request is now refused
+    bare = fetch_raw(client, "r1", 0, {"rank": "a"})
+    assert bare.status_code == 400
+    detail = bare.json()["detail"]
+    assert detail["reason"] == "generation_required"
+    assert detail["current_generation"] == 1
+    assert "samples" not in bare.json()
+
+    # naming the current generation restores service, sliced by the new roster
+    ok = fetch_raw(client, "r1", 0, {"rank": "a", "generation": 1})
+    assert ok.status_code == 200, ok.text
+    assert ok.json()["samples"] == [0, 1, 2]
+
+    # a brand-new rank that only exists in the current group stays rank-only
+    assert fetch(client, "r1", 0, "c")["samples"] == [3, 4, 5]
+
+
+def test_carried_over_rank_must_name_generation_through_later_groups(client):
+    make_round(client, list(range(60)), 3, ["a", "b"])
+    client.put("/rounds/r1/group", json={"ranks": ["a", "x"]})  # gen 1, 'a' now historic
+    client.put("/rounds/r1/group", json={"ranks": ["y", "a"]})  # gen 2
+    # still forced to name the generation, even two swaps later
+    bare = fetch_raw(client, "r1", 0, {"rank": "a"})
+    assert bare.status_code == 400
+    assert bare.json()["detail"]["reason"] == "generation_required"
+    stale = fetch_raw(client, "r1", 0, {"rank": "a", "generation": 1})
+    assert stale.status_code == 409
+    ok = fetch_raw(client, "r1", 0, {"rank": "a", "generation": 2})
+    assert ok.status_code == 200, ok.text
+
+
+def test_stale_prefetcher_reusing_a_rank_cannot_touch_new_group(client):
+    """The reported bug: an old loader with queued prefetches reuses a rank
+    that the new group also uses. Without the guard it would slice new-group
+    samples and its echoed generation could then confirm into the new group."""
+    make_round(client, list(range(20)), 2, ["gpu0", "gpu1"])
+    # old loader prefetches step 1 while still on generation 0
+    prefetched = fetch(client, "r1", 1, "gpu0")
+    assert prefetched["generation"] == 0
+
+    # card swap: gpu0 keeps its name inside a new group
+    client.put("/rounds/r1/group", json={"ranks": ["gpu0", "gpu2", "gpu3"]})
+
+    # the old loader's queued, generation-less request is refused, no samples
+    stale_bare = fetch_raw(client, "r1", 0, {"rank": "gpu0"})
+    assert stale_bare.status_code == 400
+    assert stale_bare.json()["detail"]["reason"] == "generation_required"
+    # and even if it stamps its old generation, it is refused rather than
+    # handed a slice of the new group
+    stale_gen = fetch_raw(client, "r1", 0, {"rank": "gpu0", "generation": 0})
+    assert stale_gen.status_code == 409
+    assert "samples" not in stale_gen.json()
+
+    # its late confirmation for generation 0 stays void in the new group
+    late = client.post(
+        "/rounds/r1/steps/1/confirm",
+        json={"rank": "gpu0", "generation": 0},
+    )
+    assert late.json()["counted"] is False
+    assert late.json()["reason"] == "stale_generation"
+    assert client.get("/rounds/r1").json()["completed_steps"] == 0
+
+    # the current loader, dispatched the new code, is served correctly; the
+    # round resumes at base_offset 0 because nothing was confirmed pre-swap
+    fresh = fetch_raw(client, "r1", 0, {"rank": "gpu0", "generation": 1})
+    assert fresh.status_code == 200
+    assert fresh.json()["samples"] == [0, 1]
+
+
+def test_non_member_rank_is_forbidden_even_with_matching_generation(client):
+    make_round(client, list(range(12)), 3, ["a", "b"])
+    client.put("/rounds/r1/group", json={"ranks": ["x", "y"]})
+    # a rank from an old group naming the current generation still can't fetch
+    resp = fetch_raw(client, "r1", 0, {"rank": "a", "generation": 1})
+    assert resp.status_code == 403
+    assert "samples" not in resp.json()
+
+
+def test_upgraded_volume_backfills_old_rosters_into_rank_history(
+    tmp_path, monkeypatch
+):
+    """A database written by the pre-upgrade service (no rank_history table)
+    keeps working on the same volume, and its historical rosters count when
+    deciding whether a rank-only fetch must carry a generation."""
+    db_file = str(tmp_path / "sampler.db")
+
+    # build an old-schema database directly, the way the previous version did
+    conn = sqlite3.connect(db_file)
+    conn.executescript(
+        """
+        CREATE TABLE rounds (
+            round_id TEXT PRIMARY KEY, batch_size INTEGER NOT NULL,
+            total_samples INTEGER NOT NULL, created_at TEXT NOT NULL);
+        CREATE TABLE samples (
+            round_id TEXT NOT NULL, idx INTEGER NOT NULL, sample_json TEXT NOT NULL,
+            PRIMARY KEY (round_id, idx));
+        CREATE UNIQUE INDEX samples_unique ON samples (round_id, sample_json);
+        CREATE TABLE generations (
+            round_id TEXT NOT NULL, seq INTEGER NOT NULL, base_offset INTEGER NOT NULL,
+            batch_size INTEGER NOT NULL, ranks_json TEXT NOT NULL,
+            step_size INTEGER NOT NULL, completed_steps INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL, PRIMARY KEY (round_id, seq));
+        CREATE TABLE confirmations (
+            round_id TEXT NOT NULL, gen_seq INTEGER NOT NULL, step INTEGER NOT NULL,
+            rank_json TEXT NOT NULL, created_at TEXT NOT NULL,
+            PRIMARY KEY (round_id, gen_seq, step, rank_json));
+        """
+    )
+    conn.execute(
+        "INSERT INTO rounds VALUES ('r1', 2, 20, '2026-01-01T00:00:00+00:00')"
+    )
+    conn.executemany(
+        "INSERT INTO samples VALUES ('r1', ?, ?)",
+        [(i, json.dumps(i)) for i in range(20)],
+    )
+    conn.execute(
+        "INSERT INTO generations VALUES ('r1', 0, 0, 2, ?, 4, 1, 't0')",
+        (json.dumps(["a", "b"]),),
+    )
+    conn.execute(
+        "INSERT INTO generations VALUES ('r1', 1, 4, 2, ?, 4, 0, 't1')",
+        (json.dumps(["a", "c"]),),
+    )
+    conn.commit()
+    conn.close()
+
+    monkeypatch.setenv("DB_PATH", db_file)
+    with TestClient(app) as c:
+        state = c.get("/rounds/r1").json()
+        assert state["generation"] == 1  # old data still readable
+        # 'a' appeared in the pre-upgrade generation 0: rank-only fetch refused
+        bare = fetch_raw(c, "r1", 0, {"rank": "a"})
+        assert bare.status_code == 400
+        assert bare.json()["detail"]["reason"] == "generation_required"
+        # with the current generation it fetches from the resumed offset
+        ok = fetch_raw(c, "r1", 0, {"rank": "a", "generation": 1})
+        assert ok.status_code == 200
+        assert ok.json()["samples"] == [4, 5]
+        # 'c' only exists in the current group: rank-only still works
+        assert fetch(c, "r1", 0, "c")["samples"] == [6, 7]
+
+    # a second startup must not re-run or break on the backfill
+    with TestClient(app) as c2:
+        assert c2.get("/healthz").json() == {"ok": True}
+
+
+def test_concurrent_regroup_responses_describe_their_own_submission(
+    tmp_path, monkeypatch
+):
+    """Even when the later regroup's response is observed first, every
+    response must describe the group state committed by that exact request,
+    not whatever generation happens to be newest when the body is built."""
+    monkeypatch.setenv("DB_PATH", str(tmp_path / "sampler.db"))
+    # independent clients: each owns its own portal thread and SQLite
+    # connection, matching how real processes hit the service concurrently
+    with TestClient(app) as setup, TestClient(app) as c1, TestClient(app) as c2:
+        resp = setup.post(
+            "/rounds",
+            json={
+                "round_id": "r1",
+                "samples": list(range(120)),
+                "batch_size": 2,
+                "ranks": ["a", "b"],
+            },
+        )
+        assert resp.status_code == 201, resp.text
+
+        results: dict[str, dict] = {}
+        errors: list[Exception] = []
+        barrier = threading.Barrier(2)
+
+        def submit(client: TestClient, name: str, ranks: list[str]) -> None:
+            try:
+                barrier.wait()
+                r = client.put("/rounds/r1/group", json={"ranks": ranks})
+                assert r.status_code == 201, r.text
+                results[name] = r.json()
+            except Exception as exc:  # pragma: no cover - failure reporting only
+                errors.append(exc)
+
+        t1 = threading.Thread(target=submit, args=(c1, "g1", ["x", "y"]))
+        t2 = threading.Thread(target=submit, args=(c2, "g2", ["p", "q", "r"]))
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+        assert not errors
+
+        # whichever thread commits first takes seq 1; the invariant is that
+        # each response describes its own submission's row, never a mix with
+        # the other request's roster or batch geometry
+        g1, g2 = results["g1"], results["g2"]
+        assert g1["ranks"] == ["x", "y"] and g1["step_size"] == 4
+        assert g2["ranks"] == ["p", "q", "r"] and g2["step_size"] == 6
+        assert {g1["generation"], g2["generation"]} == {1, 2}
+        own = {g1["generation"]: g1, g2["generation"]: g2}
+        # the carried-over consumed position is identical and not rescanned
+        assert g1["base_offset"] == g2["base_offset"] == 0
+        # every response row matches what actually landed in the database
+        assert own[1]["ranks"] != own[2]["ranks"]
+        assert setup.get("/rounds/r1").json()["generation"] == 2
+
+        # each response must equal the exact generation row committed in SQLite
+        db_conn = sqlite3.connect(os.environ["DB_PATH"])
+        db_conn.row_factory = sqlite3.Row
+        for body in (g1, g2):
+            row = db_conn.execute(
+                "SELECT ranks_json, step_size, base_offset FROM generations"
+                " WHERE round_id = 'r1' AND seq = ?",
+                (body["generation"],),
+            ).fetchone()
+            assert row["ranks_json"] == json.dumps(body["ranks"])
+            assert row["step_size"] == body["step_size"]
+            assert row["base_offset"] == body["base_offset"]
+        db_conn.close()

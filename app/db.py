@@ -6,6 +6,7 @@ connection time, so tests and operators can relocate it without touching code.
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 
@@ -54,6 +55,18 @@ CREATE TABLE IF NOT EXISTS confirmations (
     created_at TEXT NOT NULL,
     PRIMARY KEY (round_id, gen_seq, step, rank_json)
 );
+
+-- Every rank that has ever belonged to a group of the round, mapped to the
+-- first generation in which it appeared. This makes "did this rank serve in
+-- any earlier group of this round?" an O(1) indexed lookup, so request
+-- validation never scans the historical group rosters. It also covers rows
+-- backfilled from a pre-upgrade database volume (see backfill_rank_history).
+CREATE TABLE IF NOT EXISTS rank_history (
+    round_id   TEXT NOT NULL,
+    rank_json  TEXT NOT NULL,               -- canonical JSON-encoded rank
+    first_seq  INTEGER NOT NULL,             -- generation in which it first appeared
+    PRIMARY KEY (round_id, rank_json)
+) WITHOUT ROWID;
 """
 
 
@@ -74,9 +87,41 @@ def connect() -> sqlite3.Connection:
     return conn
 
 
+def backfill_rank_history(conn: sqlite3.Connection) -> None:
+    """Populate ``rank_history`` from generations written before the upgrade.
+
+    Runs once at startup on databases that predate the table. Each historical
+    roster is walked in (round, seq) order; ``INSERT OR IGNORE`` keeps the
+    lowest seq (the generation in which a rank first appeared). This is a
+    one-time migration over already-committed rosters, not part of any request
+    path — fetch/regroup never scan old rosters.
+    """
+    rows = conn.execute(
+        "SELECT round_id, seq, ranks_json FROM generations"
+        " ORDER BY round_id, seq"
+    ).fetchall()
+    payload = []
+    for row in rows:
+        for rank in json.loads(row["ranks_json"]):
+            payload.append(
+                (row["round_id"], json.dumps(rank, ensure_ascii=False, sort_keys=True), row["seq"])
+            )
+    if payload:
+        conn.executemany(
+            "INSERT OR IGNORE INTO rank_history (round_id, rank_json, first_seq)"
+            " VALUES (?, ?, ?)",
+            payload,
+        )
+
+
 def init_db() -> None:
     conn = connect()
     try:
         conn.executescript(SCHEMA)
+        # Pre-upgrade volumes already contain generations but no rank_history.
+        # Backfill only when the index is empty (fresh databases have nothing
+        # to migrate, and upgraded databases only pay this cost once).
+        if conn.execute("SELECT 1 FROM rank_history LIMIT 1").fetchone() is None:
+            backfill_rank_history(conn)
     finally:
         conn.close()
